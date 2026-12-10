@@ -48,5 +48,5 @@ jobs:
           git add docs
           [ -d data ] && git add data
           git diff --quiet --cached || git commit -m "Update drifter report and data [skip ci]"
-          git pull --rebase
+          git pull --rebase -X theirs   # keep this run's freshly generated files if both changed
           git push
