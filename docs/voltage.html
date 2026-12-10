@@ -47,21 +47,19 @@
   </div>
   <h1>Askja Surface Drifter — Live Status</h1>
   <nav class="tabs"><a href="index.html">Temperature</a><a href="voltage.html" class="active">Voltage &amp; health</a></nav>
-  <div class="meta">Report generated 2026-12-10 17:29 UTC · refreshes automatically every 3 hours</div>
+  <div class="meta">Report generated 2026-12-10 18:06 UTC · refreshes automatically every 3 hours</div>
   <div class="meta">Participants: Angel Ruiz-Angulo, Mara Navarro-Buigues, Mathis Blache, Alyssa Pilkingon, Steffen Mischke, Denis Legrand, Ragnar Þrastarson</div>
 
-  <div class="banner warning">No voltage column was found in the data. Columns received:
-    Platform-ID, GPS-Latitude(deg), GPS-Longitude(deg), SST(degC), SLP(mB), Battery(volts), Drogue (cnts), </br>. Set <code>VOLTAGE_COL</code> in generate_report.py.</div>
-  <h2>Reporting cadence</h2>
+  <div class="stats">
+    <div class="stat"><div class="v">8.000</div><div class="k">latest Battery(volts)<br>2026-12-10 15:15 UTC</div></div>
+    <div class="stat"><div class="v">-1.9 mV/day</div><div class="k">trend, last 7 days</div></div>
+    <div class="stat"><div class="v">5.000 – 9.200</div><div class="k">min – max, full record</div></div>
+    <div class="stat"><div class="v">11956</div><div class="k">reports archived since<br>2026-07-06</div></div>
+  </div>
   <figure>
-    <img src="assets/report_gaps.png" alt="Hours between reports">
-    <figcaption>Hours between consecutive reports; red bars are later than expected</figcaption>
-  </figure>
-
-  <h2>All channels</h2>
-  <figure>
-    <img src="assets/channels.png" alt="All numeric channels">
-    <figcaption>Every numeric column the drifter reports (axes trimmed to exclude single outliers)</figcaption>
+    <img src="assets/health.png" alt="Battery voltage, SST, GPS position and reporting gaps">
+    <figcaption>Battery voltage (smoothed line and recent trend), SST, GPS position, and
+    hours between reports (red = later than expected), over the whole deployment</figcaption>
   </figure>
 </body>
 </html>
