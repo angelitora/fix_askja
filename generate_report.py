@@ -18,6 +18,10 @@ import os
 import glob
 from datetime import datetime, timezone
 
+import matplotlib
+matplotlib.use("Agg")   # headless: no display on GitHub Actions
+import pandas as pd
+
 import drifter_tools as dt
 
 # ---------------------------------------------------------------
@@ -40,6 +44,24 @@ SMOOTH_WINDOW = 5
 SST_VMIN, SST_VMAX = 4.5, 6.5   # map color scale
 TS_YMIN, TS_YMAX = 1.5, 10.5    # timeseries y-axis — independent of the map's color scale, wide enough not to crop real excursions
 CONTOURS_CSV = "askja_contours.csv"  # optional; skipped if missing
+
+# --- Data archive -------------------------------------------------
+# Every row the drifter ever sends is merged into one cumulative CSV
+# (deduplicated on timestamp), and each day's raw API response is also
+# kept verbatim. Both are committed to the repo by the workflow, so the
+# full record survives even after the sensor dies and the API's
+# days_ago window no longer reaches back to it.
+DATA_DIR = "data"
+ARCHIVE_CSV = os.path.join(DATA_DIR, f"drifter_{PLATFORM_ID}_all.csv")
+RAW_DIR = os.path.join(DATA_DIR, "raw")
+# First run only (no archive yet): ask the API for this many days, to
+# backfill as much history as the server will give.
+BACKFILL_DAYS = 400
+
+# --- Voltage page --------------------------------------------------
+VOLTAGE_COL = "Battery (volts)"   # exact column name from the API (None = auto-detect)
+VOLTAGE_CUTOFF = None     # e.g. 3.0 to draw a low-voltage line; None = no line
+VOLTAGE_TREND_DAYS = 7
 
 OUT_DIR = "docs"
 ASSETS_DIR = os.path.join(OUT_DIR, "assets")
@@ -65,11 +87,34 @@ def get_logo_files():
 def main():
     os.makedirs(ASSETS_DIR, exist_ok=True)
 
-    df = dt.fetch_drifter_data(
-        platform_id=PLATFORM_ID, days_ago=DAYS_AGO, api_url=API_URL,
-        auth_user=AUTH_USER, auth_pass=AUTH_PASS, smooth_window=SMOOTH_WINDOW,
-    )
-    print(f"Fetched {len(df)} row(s), {df.index.min()} to {df.index.max()}")
+    # --- 1. fetch & archive ------------------------------------------
+    first_run = not os.path.isfile(ARCHIVE_CSV)
+    fetch_days = BACKFILL_DAYS if first_run else DAYS_AGO
+    fetch_error = None
+    try:
+        raw_text = dt.fetch_drifter_raw(PLATFORM_ID, fetch_days, API_URL,
+                                        AUTH_USER, AUTH_PASS)
+        dt.save_raw_snapshot(raw_text, RAW_DIR, PLATFORM_ID)
+        fresh = dt.parse_drifter_csv(raw_text)
+        print(f"Fetched {len(fresh)} row(s) (days_ago={fetch_days})")
+    except Exception as e:
+        # Server down / sensor dead: keep going with what's archived, so
+        # the website still shows the last known data instead of breaking.
+        fetch_error = str(e)
+        fresh = dt.parse_drifter_csv("")
+        print(f"Fetch failed ({e}); using the archive only.")
+
+    archive, n_new = dt.update_archive(fresh, ARCHIVE_CSV)
+    print(f"Archive: {len(archive)} row(s) total, {n_new} new -> {ARCHIVE_CSV}")
+    if archive.empty:
+        raise SystemExit("No data fetched and no archive yet - nothing to plot.")
+
+    # --- 2. plotting window: last DAYS_AGO days of *available* data ---
+    # (measured back from the last report, not from now, so the plots
+    # keep showing the final weeks if the drifter goes silent)
+    df = archive[archive.index >= archive.index.max() - pd.Timedelta(days=DAYS_AGO)].copy()
+    df["sst_smooth"] = df["SST(degC)"].rolling(window=SMOOTH_WINDOW, center=True).mean()
+    print(f"Plotting {len(df)} row(s), {df.index.min()} to {df.index.max()}")
 
     summary = dt.summarize_latest_temperature(
         df, window_hours=3, expected_interval_hours=3,
@@ -168,10 +213,164 @@ def main():
         save=True, outfile=os.path.join(ASSETS_DIR, "map_last_positions.png"),
     )
 
-    write_html(summary)
+    voltage_info = make_voltage_plots(archive)
+
+    write_html(summary, archive, fetch_error)
+    write_voltage_html(summary, archive, voltage_info)
 
 
-def write_html(summary):
+def make_voltage_plots(archive):
+    """Voltage time series, report-gap plot and all-channels plot, all
+    from the FULL archive (whole deployment), for the second page."""
+    col = VOLTAGE_COL or dt.find_voltage_column(archive)
+    info = {"col": col, "latest": None, "slope": None, "n_trend": 0}
+    if col and col in archive.columns:
+        s = archive[col].dropna()
+        if not s.empty:
+            info["latest"] = (s.index[-1], float(s.iloc[-1]))
+            info["min"], info["max"] = float(s.min()), float(s.max())
+            info["slope"], info["n_trend"] = dt.voltage_trend(
+                archive, col, last_days=VOLTAGE_TREND_DAYS)
+            dt.plot_voltage(
+                archive, col, smooth_window=SMOOTH_WINDOW, cutoff=VOLTAGE_CUTOFF,
+                trend_days=VOLTAGE_TREND_DAYS,
+                title=f"Drifter {PLATFORM_ID} \u2014 {col}, full record",
+                save=True, outfile=os.path.join(ASSETS_DIR, "voltage.png"), show=False,
+            )
+    else:
+        print(f"No voltage column found. Columns: {list(archive.columns)}")
+
+    dt.plot_report_gaps(
+        archive, expected_interval_hours=3,
+        title=f"Drifter {PLATFORM_ID} \u2014 hours between reports",
+        save=True, outfile=os.path.join(ASSETS_DIR, "report_gaps.png"), show=False,
+    )
+    dt.plot_all_channels(
+        archive, title=f"Drifter {PLATFORM_ID} \u2014 all numeric channels",
+        save=True, outfile=os.path.join(ASSETS_DIR, "channels.png"), show=False,
+    )
+    return info
+
+
+PAGE_CSS = """
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 900px;
+          margin: 2rem auto; padding: 0 1rem; color: #222; }
+  h1 { font-size: 1.6rem; }
+  h2 { font-size: 1.2rem; margin-top: 2rem; }
+  .logos { display: flex; flex-wrap: nowrap; align-items: center; gap: 1.5rem; margin-bottom: 1rem; }
+  .logos img { max-height: 60px; width: auto; border: none; border-radius: 0; }
+  nav.tabs { display: flex; gap: 0.25rem; border-bottom: 2px solid #ddd; margin: 1rem 0 1.25rem; }
+  nav.tabs a { padding: 0.5rem 1rem; text-decoration: none; color: #555;
+               border-radius: 6px 6px 0 0; margin-bottom: -2px; border: 2px solid transparent; }
+  nav.tabs a:hover { color: #000; background: #f4f4f4; }
+  nav.tabs a.active { color: #000; font-weight: 600; border-color: #ddd; border-bottom-color: #fff;
+                      background: #fff; }
+  .meta { color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }
+  .summary { background: #f4f8fb; border-left: 4px solid #2b7de9; padding: 1rem 1.25rem;
+              border-radius: 4px; margin-bottom: 1.5rem; font-size: 1.05rem; }
+  .banner.warning { background: #fff3cd; border-left: 4px solid #e6a700; padding: 0.9rem 1.1rem;
+                      border-radius: 4px; margin-bottom: 1.5rem; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+           gap: 0.75rem; margin-bottom: 1.5rem; }
+  .stat { background: #f7f7f7; border-radius: 6px; padding: 0.75rem 1rem; }
+  .stat .v { font-size: 1.35rem; font-weight: 600; }
+  .stat .k { font-size: 0.8rem; color: #666; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  .grid figure { margin: 0; }
+  figure { margin: 0 0 1.25rem; }
+  img { width: 100%; border-radius: 6px; border: 1px solid #ddd; }
+  figcaption { font-size: 0.85rem; color: #555; margin-top: 0.3rem; text-align: center; }
+  @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } .logos img { max-height: 36px; } .logos { gap: 0.75rem; } }
+"""
+
+
+def page_header(active, generated_at):
+    """Logos + title + tab bar + meta lines, shared by every page."""
+    logo_imgs = get_logo_files()
+    logo_bar = ""
+    if logo_imgs:
+        imgs_html = "\n    ".join(
+            f'<img src="assets/logos/{f}" alt="logo">' for f in logo_imgs
+        )
+        logo_bar = f'<div class="logos">\n    {imgs_html}\n  </div>'
+
+    tabs = [("index.html", "Temperature"), ("voltage.html", "Voltage &amp; health")]
+    nav = "".join(
+        f'<a href="{href}"{" class=\"active\"" if href == active else ""}>{label}</a>'
+        for href, label in tabs
+    )
+    return f"""{logo_bar}
+  <h1>Askja Surface Drifter \u2014 Live Status</h1>
+  <nav class="tabs">{nav}</nav>
+  <div class="meta">Report generated {generated_at} \u00b7 refreshes automatically every 3 hours</div>
+  <div class="meta">Participants: Angel Ruiz-Angulo, Mara Navarro-Buigues, Mathis Blache, Alyssa Pilkingon, Steffen Mischke, Denis Legrand, Ragnar \u00derastarson</div>"""
+
+
+def page(title, active, generated_at, body):
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="1800">
+<title>{title}</title>
+<style>{PAGE_CSS}</style>
+</head>
+<body>
+  {page_header(active, generated_at)}
+{body}
+</body>
+</html>
+"""
+
+
+def write_voltage_html(summary, archive, info):
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    col = info["col"]
+
+    if info["latest"] is not None:
+        t_last, v_last = info["latest"]
+        slope = info["slope"]
+        slope_txt = (f"{slope*1000:+.1f} mV/day" if slope is not None else "n/a")
+        stats = f"""
+  <div class="stats">
+    <div class="stat"><div class="v">{v_last:.3f}</div><div class="k">latest {col}<br>{t_last:%Y-%m-%d %H:%M} UTC</div></div>
+    <div class="stat"><div class="v">{slope_txt}</div><div class="k">trend, last {VOLTAGE_TREND_DAYS:g} days</div></div>
+    <div class="stat"><div class="v">{info['min']:.3f} \u2013 {info['max']:.3f}</div><div class="k">min \u2013 max, full record</div></div>
+    <div class="stat"><div class="v">{len(archive)}</div><div class="k">reports archived since<br>{archive.index.min():%Y-%m-%d}</div></div>
+  </div>
+  <figure>
+    <img src="assets/voltage.png" alt="Voltage time series">
+    <figcaption>{col} over the whole deployment (raw, smoothed, and recent linear trend)</figcaption>
+  </figure>"""
+    else:
+        stats = f"""
+  <div class="banner warning">No voltage column was found in the data. Columns received:
+    {", ".join(archive.columns)}. Set <code>VOLTAGE_COL</code> in generate_report.py.</div>"""
+
+    channels = ""
+    if os.path.isfile(os.path.join(ASSETS_DIR, "channels.png")):
+        channels = """
+  <h2>All channels</h2>
+  <figure>
+    <img src="assets/channels.png" alt="All numeric channels">
+    <figcaption>Every numeric column the drifter reports (axes trimmed to exclude single outliers)</figcaption>
+  </figure>"""
+
+    body = f"""{stats}
+  <h2>Reporting cadence</h2>
+  <figure>
+    <img src="assets/report_gaps.png" alt="Hours between reports">
+    <figcaption>Hours between consecutive reports; red bars are later than expected</figcaption>
+  </figure>
+{channels}"""
+    html = page("ASKJA Drifter \u2014 Voltage &amp; health", "voltage.html", generated_at, body)
+    with open(os.path.join(OUT_DIR, "voltage.html"), "w") as f:
+        f.write(html)
+    print(f"Wrote {os.path.join(OUT_DIR, 'voltage.html')}")
+
+
+def write_html(summary, archive=None, fetch_error=None):
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     stale_banner = ""
@@ -182,48 +381,14 @@ def write_html(summary):
           satellite coverage gap (e.g. drifter too far north). Values
           below may be outdated.
         </div>"""
-        
-    # Auto-discovered logos — if none are uploaded yet, this is just an
-    # empty list and the logo bar is skipped entirely (no broken links).
-    logo_imgs = get_logo_files()
-    logo_bar = ""
-    if logo_imgs:
-        imgs_html = "\n    ".join(
-            f'<img src="assets/logos/{f}" alt="logo">' for f in logo_imgs
-        )
-        logo_bar = f'<div class="logos">\n    {imgs_html}\n  </div>'
+    if fetch_error:
+        stale_banner += f"""
+        <div class="banner warning">
+          The data server could not be reached on this run; showing the
+          last archived data.
+        </div>"""
 
-    html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="1800">
-<title>ASKJA Drifter \u2014 Live Status</title>
-<style>
-  body {{ font-family: -apple-system, Segoe UI, Roboto, sans-serif; max-width: 900px;
-          margin: 2rem auto; padding: 0 1rem; color: #222; }}
-  h1 {{ font-size: 1.6rem; }}
-  .logos {{ display: flex; flex-wrap: nowrap; align-items: center; gap: 1.5rem; margin-bottom: 1rem; }}
-  .logos img {{ max-height: 60px; width: auto; border: none; border-radius: 0; }}
-  .meta {{ color: #666; font-size: 0.9rem; margin-bottom: 1.5rem; }}
-  .summary {{ background: #f4f8fb; border-left: 4px solid #2b7de9; padding: 1rem 1.25rem;
-              border-radius: 4px; margin-bottom: 1.5rem; font-size: 1.05rem; }}
-  .banner.warning {{ background: #fff3cd; border-left: 4px solid #e6a700; padding: 0.9rem 1.1rem;
-                      border-radius: 4px; margin-bottom: 1.5rem; }}
-  .grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }}
-  .grid figure {{ margin: 0; }}
-  img {{ width: 100%; border-radius: 6px; border: 1px solid #ddd; }}
-  figcaption {{ font-size: 0.85rem; color: #555; margin-top: 0.3rem; text-align: center; }}
-  @media (max-width: 700px) {{ .grid {{ grid-template-columns: 1fr; }} .logos img {{ max-height: 36px; }} .logos {{ gap: 0.75rem; }} }}
-</style>
-</head>
-<body>
-  {logo_bar}
-  <h1>Askja Surface Drifter \u2014 Live Status</h1>
-  <div class="meta">Report generated {generated_at} \u00b7 refreshes automatically every 3 hours</div>
-  <div class="meta">Participants: Angel Ruiz-Angulo, Mara Navarro-Buigues, Mathis Blache, Alyssa Pilkingon, Steffen Mischke, Denis Legrand, Ragnar \u00derastarson</div>
-  {stale_banner}
+    body = f"""  {stale_banner}
   <div class="summary">{summary['text']}</div>
 
   <figure>
@@ -244,10 +409,8 @@ def write_html(summary):
       <img src="assets/map_last_positions.png" alt="Last positions map">
       <figcaption>Most recent positions</figcaption>
     </figure>
-  </div>
-</body>
-</html>
-"""
+  </div>"""
+    html = page("ASKJA Drifter \u2014 Live Status", "index.html", generated_at, body)
     with open(os.path.join(OUT_DIR, "index.html"), "w") as f:
         f.write(html)
     print(f"Wrote {os.path.join(OUT_DIR, 'index.html')}")

@@ -205,23 +205,268 @@ class Domain:
 # ---------------------------------------------------------------------
 # 1. Fetch & prepare drifter data
 # ---------------------------------------------------------------------
+TIME_COL = "Timestamp(UTC)"
+
+
+def fetch_drifter_raw(platform_id, days_ago, api_url, auth_user, auth_pass,
+                       timeout=60):
+    """
+    Fetch the raw CSV text from the LDL API, exactly as the server sent it.
+    Kept separate from parsing so the untouched text can be archived.
+    """
+    params = {"platform_id": platform_id, "days_ago": str(days_ago)}
+    auth = HTTPBasicAuth(auth_user, auth_pass)
+    response = requests.get(api_url, params=params, auth=auth, timeout=timeout)
+    response.raise_for_status()
+    return response.text
+
+
+def parse_drifter_csv(text):
+    """
+    Parse raw API CSV text into a DataFrame indexed by UTC timestamp.
+    Every column the API sends is kept (SST, GPS, voltage, whatever else),
+    with whitespace stripped from the names. Returns an empty DataFrame
+    with a DatetimeIndex if the text has no data rows.
+    """
+    if not text or not text.strip():
+        return pd.DataFrame(index=pd.DatetimeIndex([], name=TIME_COL))
+    df = pd.read_csv(StringIO(text))
+    df.columns = df.columns.str.strip()
+    if TIME_COL not in df.columns or df.empty:
+        return pd.DataFrame(index=pd.DatetimeIndex([], name=TIME_COL))
+    df[TIME_COL] = pd.to_datetime(df[TIME_COL])
+    return df.set_index(TIME_COL).sort_index()
+
+
 def fetch_drifter_data(platform_id, days_ago, api_url, auth_user, auth_pass,
                         smooth_window=3):
     """
     Fetch drifter SST/GPS data from the LDL API and return a DataFrame
     indexed by UTC timestamp, with an added rolling-mean SST column.
     """
-    params = {"platform_id": platform_id, "days_ago": str(days_ago)}
-    auth = HTTPBasicAuth(auth_user, auth_pass)
-    response = requests.get(api_url, params=params, auth=auth)
-    response.raise_for_status()
-
-    df = pd.read_csv(StringIO(response.text))
-    df.columns = df.columns.str.strip()
-    df["Timestamp(UTC)"] = pd.to_datetime(df["Timestamp(UTC)"])
-    df = df.set_index("Timestamp(UTC)").sort_index()
-    df["sst_smooth"] = df["SST(degC)"].rolling(window=smooth_window, center=True).mean()
+    text = fetch_drifter_raw(platform_id, days_ago, api_url, auth_user, auth_pass)
+    df = parse_drifter_csv(text)
+    if "SST(degC)" in df.columns:
+        df["sst_smooth"] = df["SST(degC)"].rolling(window=smooth_window, center=True).mean()
     return df
+
+
+# ---------------------------------------------------------------------
+# Archive: keep every row the drifter ever sent, in plain CSV
+# ---------------------------------------------------------------------
+def update_archive(new_df, archive_path):
+    """
+    Merge freshly fetched rows into a cumulative CSV archive and save it.
+
+    - Rows are keyed on the timestamp; if the same timestamp arrives
+      again, the newest copy wins (so a server-side correction replaces
+      the old value instead of duplicating it).
+    - Columns are the union of old and new, so if the API starts or stops
+      sending a column nothing already archived is lost.
+    - An empty fetch (sensor dead, server hiccup) never shrinks the
+      archive: the existing file is left exactly as it was.
+
+    Derived columns (e.g. 'sst_smooth') are NOT archived, only what the
+    instrument actually sent.
+
+    Returns (merged_df, n_new_rows).
+    """
+    import os
+    new_df = new_df.drop(columns=[c for c in new_df.columns if c == "sst_smooth"],
+                          errors="ignore")
+    old_df = load_archive(archive_path)
+
+    if new_df.empty:
+        return old_df, 0
+
+    n_before = len(old_df)
+    merged = pd.concat([old_df, new_df])
+    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+    merged.index.name = TIME_COL
+    n_new = len(merged) - n_before
+
+    os.makedirs(os.path.dirname(archive_path) or ".", exist_ok=True)
+    tmp = archive_path + ".tmp"
+    merged.to_csv(tmp, date_format="%Y-%m-%d %H:%M:%S")
+    os.replace(tmp, archive_path)   # atomic: a crash mid-write can't corrupt the archive
+    return merged, n_new
+
+
+def load_archive(archive_path):
+    """Load the cumulative archive written by `update_archive` (empty if none yet)."""
+    import os
+    if not os.path.isfile(archive_path):
+        return pd.DataFrame(index=pd.DatetimeIndex([], name=TIME_COL))
+    df = pd.read_csv(archive_path)
+    df[TIME_COL] = pd.to_datetime(df[TIME_COL])
+    return df.set_index(TIME_COL).sort_index()
+
+
+def save_raw_snapshot(text, raw_dir, platform_id, when=None):
+    """
+    Save the API response verbatim, one file per UTC day (later runs on
+    the same day overwrite it). A safety net next to the merged archive:
+    if parsing ever goes wrong, the original text is still there.
+    ~30 KB/day, so roughly 10 MB a year.
+    """
+    import os
+    from datetime import datetime, timezone
+    when = when or datetime.now(timezone.utc)
+    os.makedirs(raw_dir, exist_ok=True)
+    path = os.path.join(raw_dir, f"{platform_id}_{when:%Y-%m-%d}.csv")
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
+# ---------------------------------------------------------------------
+# Voltage / engineering channels
+# ---------------------------------------------------------------------
+def find_voltage_column(df):
+    """
+    Guess which column holds the battery/supply voltage, since the exact
+    name depends on the API. Matches e.g. 'Battery(V)', 'Voltage(V)',
+    'Vbatt', 'BattVolt(V)'. Returns the column name or None.
+    """
+    import re
+    pats = [r"batt", r"volt", r"\(v\)$", r"^v[_ -]?bat", r"^vbat"]
+    for pat in pats:
+        for c in df.columns:
+            if re.search(pat, c.strip().lower()):
+                if pd.api.types.is_numeric_dtype(df[c]):
+                    return c
+    return None
+
+
+def voltage_trend(df, col, last_days=7):
+    """
+    Linear trend of voltage over the last `last_days` of data, in V/day.
+    Returns (slope_v_per_day, n_points) or (None, n) if too few points.
+    """
+    s = df[col].dropna()
+    if s.empty:
+        return None, 0
+    s = s[s.index >= s.index.max() - pd.Timedelta(days=last_days)]
+    if len(s) < 3:
+        return None, len(s)
+    t_days = (s.index - s.index[0]).total_seconds() / 86400.0
+    if t_days.max() == 0:
+        return None, len(s)
+    slope = np.polyfit(np.asarray(t_days), s.values, 1)[0]
+    return float(slope), len(s)
+
+
+def plot_voltage(df, col, smooth_window=5, cutoff=None, trend_days=7,
+                 title="Drifter supply voltage",
+                 save=False, outfile="voltage.png", dpi=200, show=True):
+    """
+    Voltage time series over the whole archive: raw points, a rolling
+    mean, an optional low-voltage cutoff line, and the recent linear trend
+    drawn over the last `trend_days`.
+    """
+    s = df[col].dropna()
+    fig, ax = plt.subplots(figsize=(12, 5))
+    ax.plot(s.index, s.values, marker="o", ms=2.5, lw=0.6, alpha=0.45,
+            color="tab:blue", label="raw")
+    ax.plot(s.index, s.rolling(smooth_window, center=True).mean(), lw=1.8,
+            color="tab:orange", label=f"{smooth_window}-pt smoothed")
+
+    slope, _ = voltage_trend(df, col, last_days=trend_days)
+    if slope is not None:
+        recent = s[s.index >= s.index.max() - pd.Timedelta(days=trend_days)]
+        t = (recent.index - recent.index[0]).total_seconds() / 86400.0
+        intercept = np.polyfit(np.asarray(t), recent.values, 1)[1]
+        ax.plot(recent.index, intercept + slope * np.asarray(t), "k--", lw=1.2,
+                label=f"last {trend_days:g} d trend: {slope*1000:+.1f} mV/day")
+
+    if cutoff is not None:
+        ax.axhline(cutoff, color="tab:red", lw=1, ls=":",
+                   label=f"cutoff {cutoff:g} V")
+
+    ax.set_ylabel(f"{col}")
+    ax.set_title(title)
+    ax.grid(True)
+    ax.legend(loc="lower left", fontsize=8)
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m.%y"))
+    ax.set_xlabel("Time (UTC)")
+
+    if save:
+        fig.savefig(outfile, dpi=dpi, bbox_inches="tight", facecolor="white")
+        print(f"Saved {outfile}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return fig
+
+
+def plot_report_gaps(df, expected_interval_hours=3,
+                     title="Time between reports",
+                     save=False, outfile="report_gaps.png", dpi=200, show=True):
+    """
+    Hours between consecutive reports. A healthy drifter sits on the
+    expected cadence; longer gaps (or a growing number of them) are an
+    early sign of failing power or telemetry.
+    """
+    idx = df.index.sort_values()
+    gaps = pd.Series(np.diff(idx.values).astype("timedelta64[s]").astype(float) / 3600.0,
+                     index=idx[1:])
+    fig, ax = plt.subplots(figsize=(12, 3.5))
+    late = gaps > expected_interval_hours * 1.5
+    ax.bar(gaps.index, gaps.values, width=0.08, color=np.where(late, "tab:red", "tab:gray"))
+    ax.axhline(expected_interval_hours, color="k", lw=0.8, ls="--",
+               label=f"expected {expected_interval_hours:g} h")
+    ax.set_ylabel("Hours since previous report")
+    ax.set_title(title)
+    ax.grid(True, axis="y")
+    ax.legend(loc="upper left", fontsize=8)
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m.%y"))
+    if save:
+        fig.savefig(outfile, dpi=dpi, bbox_inches="tight", facecolor="white")
+        print(f"Saved {outfile}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return fig
+
+
+def plot_all_channels(df, exclude=(), title="All numeric channels",
+                      save=False, outfile="channels.png", dpi=150, show=True):
+    """
+    One small panel per numeric column in the archive — a catch-all so
+    any engineering channel the API sends (voltage, tilt, drogue, SNR,
+    ...) gets a plot without code changes.
+    """
+    cols = [c for c in df.columns
+            if c not in exclude and pd.api.types.is_numeric_dtype(df[c])
+            and df[c].notna().any()]
+    if not cols:
+        return None
+    fig, axes = plt.subplots(len(cols), 1, figsize=(12, 2.0 * len(cols) + 0.6),
+                              sharex=True, squeeze=False)
+    for ax, c in zip(axes[:, 0], cols):
+        s = df[c].dropna()
+        ax.plot(s.index, s.values, marker="o", ms=1.8, lw=0.5, color="tab:blue")
+        ax.set_ylabel(c, fontsize=8, rotation=0, ha="right", va="center")
+        ax.grid(True)
+        lo, hi = robust_range(s.values)
+        if lo is not None and lo < hi:
+            ax.set_ylim(lo, hi)
+    axes[0, 0].set_title(title)
+    axes[-1, 0].xaxis.set_major_locator(mdates.AutoDateLocator())
+    axes[-1, 0].xaxis.set_major_formatter(mdates.DateFormatter("%d.%m.%y"))
+    fig.tight_layout()
+    if save:
+        fig.savefig(outfile, dpi=dpi, bbox_inches="tight", facecolor="white")
+        print(f"Saved {outfile}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return fig
 
 
 def summarize_latest_temperature(df, window_hours=3, expected_interval_hours=3,

@@ -9,7 +9,13 @@ on:
   workflow_dispatch: {}   # lets you trigger a run manually from the Actions tab
 
 permissions:
-  contents: write   # needed to push the regenerated docs/ folder back
+  contents: write   # needed to push the regenerated docs/ and data/ folders back
+
+# Never run two updates at once (a manual run overlapping a scheduled
+# one): they would both try to push and one would fail.
+concurrency:
+  group: drifter-report
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -32,10 +38,15 @@ jobs:
           DRIFTER_AUTH_PASS: ${{ secrets.DRIFTER_AUTH_PASS }}
         run: python generate_report.py
 
-      - name: Commit updated report
+      - name: Commit updated report and data archive
+        # always(): even if plotting failed, still save any newly
+        # archived data so nothing the drifter sent is lost.
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add docs
-          git diff --quiet --cached || git commit -m "Update drifter report [skip ci]"
+          [ -d data ] && git add data
+          git diff --quiet --cached || git commit -m "Update drifter report and data [skip ci]"
+          git pull --rebase
           git push
