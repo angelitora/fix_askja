@@ -295,10 +295,10 @@ def page_header(active, generated_at):
         logo_bar = f'<div class="logos">\n    {imgs_html}\n  </div>'
 
     tabs = [("index.html", "Temperature"), ("voltage.html", "Voltage &amp; health")]
-    nav = "".join(
-        f'<a href="{href}"{" class=\"active\"" if href == active else ""}>{label}</a>'
-        for href, label in tabs
-    )
+    nav = ""
+    for href, label in tabs:
+        cls = ' class="active"' if href == active else ""
+        nav += f'<a href="{href}"{cls}>{label}</a>'
     return f"""{logo_bar}
   <h1>Askja Surface Drifter \u2014 Live Status</h1>
   <nav class="tabs">{nav}</nav>
