@@ -1189,3 +1189,114 @@ def plot_map(df, domain, contours=None, title="Drifter track",
 
     plt.show()
     return fig
+
+
+# ---------------------------------------------------------------------
+# Health page: one stacked figure, panels in a chosen order
+# ---------------------------------------------------------------------
+def resolve_column(df, name):
+    """
+    Find `name` among df's columns, ignoring spaces and case — so
+    'Battery (volts)' and 'Battery(volts)' both match. Returns the real
+    column name, or None.
+    """
+    if name is None:
+        return None
+    key = name.replace(" ", "").lower()
+    for c in df.columns:
+        if c.replace(" ", "").lower() == key:
+            return c
+    return None
+
+
+GAPS = "__report_gaps__"   # special panel key: hours between reports
+
+
+def plot_health_panels(df, panels, smooth_window=5, trend_days=7,
+                       expected_interval_hours=3, title=None,
+                       save=False, outfile="health.png", dpi=200, show=True):
+    """
+    Stacked time series with a shared time axis, one panel per entry in
+    `panels`, drawn top to bottom in the order given. Each entry is a dict:
+
+        {"col": <column name or GAPS>, "label": <y-axis label>,
+         "ylim": (lo, hi) or None, "trend": bool, "height": float}
+
+    - ylim=None uses an outlier-trimmed range (robust_range), so a single
+      GPS glitch doesn't flatten the panel.
+    - trend=True adds a smoothed line and the linear trend over the last
+      `trend_days` (meant for the voltage panel).
+    - col=GAPS draws hours between consecutive reports (late ones in red).
+    Panels whose column isn't in df are skipped with a printed note.
+    """
+    usable = []
+    for p in panels:
+        if p["col"] == GAPS:
+            usable.append((p, GAPS))
+        else:
+            real = resolve_column(df, p["col"])
+            if real is None or not df[real].notna().any():
+                print(f"Health plot: column {p['col']!r} not found, skipping.")
+            else:
+                usable.append((p, real))
+    if not usable:
+        return None
+
+    heights = [p.get("height", 1.0) for p, _ in usable]
+    fig, axes = plt.subplots(len(usable), 1, sharex=True, squeeze=False,
+                              figsize=(12, 1.9 * sum(heights) + 0.8),
+                              gridspec_kw={"height_ratios": heights, "hspace": 0.12})
+    axes = axes[:, 0]
+
+    for ax, (p, col) in zip(axes, usable):
+        if col == GAPS:
+            idx = df.index.sort_values()
+            gaps = pd.Series(np.diff(idx.values).astype("timedelta64[s]").astype(float) / 3600.0,
+                             index=idx[1:])
+            late = gaps.values > expected_interval_hours * 1.5
+            ax.vlines(gaps.index, 0, gaps.values, lw=1.2,
+                      colors=np.where(late, "tab:red", "0.55"))
+            ax.axhline(expected_interval_hours, color="k", lw=0.8, ls="--",
+                       label=f"expected {expected_interval_hours:g} h")
+            ax.set_ylim(0, max(gaps.max() * 1.1 if len(gaps) else 0,
+                               expected_interval_hours * 2))
+            ax.legend(loc="upper left", fontsize=8)
+        else:
+            s = df[col].dropna()
+            ax.plot(s.index, s.values, marker="o", ms=2, lw=0.5, alpha=0.6,
+                    color="tab:blue", label="raw" if p.get("trend") else None)
+            if p.get("trend"):
+                ax.plot(s.index, s.rolling(smooth_window, center=True).mean(),
+                        lw=1.6, color="tab:orange", label=f"{smooth_window}-pt smoothed")
+                slope, _ = voltage_trend(df, col, last_days=trend_days)
+                if slope is not None:
+                    recent = s[s.index >= s.index.max() - pd.Timedelta(days=trend_days)]
+                    t = np.asarray((recent.index - recent.index[0]).total_seconds() / 86400.0)
+                    b = np.polyfit(t, recent.values, 1)[1]
+                    ax.plot(recent.index, b + slope * t, "k--", lw=1.2,
+                            label=f"last {trend_days:g} d: {slope*1000:+.1f} mV/day")
+                ax.legend(loc="lower left", fontsize=8)
+            if p.get("ylim"):
+                ax.set_ylim(*p["ylim"])
+            else:
+                lo, hi = robust_range(s.values)
+                if lo is not None and lo < hi:
+                    ax.set_ylim(lo, hi)
+            ax.ticklabel_format(axis="y", useOffset=False, style="plain")
+        ax.set_ylabel(p.get("label", col))
+        ax.grid(True)
+
+    if title:
+        axes[0].set_title(title)
+    axes[-1].xaxis.set_major_locator(mdates.AutoDateLocator())
+    axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%d.%m.%y"))
+    axes[-1].set_xlabel("Time (UTC)")
+
+    if save:
+        fig.savefig(outfile, dpi=dpi, bbox_inches="tight", facecolor="white")
+        print(f"Saved {outfile}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+    return fig

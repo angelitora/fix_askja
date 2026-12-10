@@ -41,8 +41,8 @@ AUTH_USER = os.environ.get("DRIFTER_AUTH_USER") or "pbe-gom"
 AUTH_PASS = os.environ.get("DRIFTER_AUTH_PASS") or "msvp"
 
 SMOOTH_WINDOW = 5
-SST_VMIN, SST_VMAX = 0.5, 5.5   # map color scale
-TS_YMIN, TS_YMAX = 0.5, 5.5    # timeseries y-axis — independent of the map's color scale, wide enough not to crop real excursions
+SST_VMIN, SST_VMAX = 4.5, 6.5   # map color scale
+TS_YMIN, TS_YMAX = 1.5, 10.5    # timeseries y-axis — independent of the map's color scale, wide enough not to crop real excursions
 CONTOURS_CSV = "askja_contours.csv"  # optional; skipped if missing
 
 # --- Data archive -------------------------------------------------
@@ -59,9 +59,19 @@ RAW_DIR = os.path.join(DATA_DIR, "raw")
 BACKFILL_DAYS = 400
 
 # --- Voltage page --------------------------------------------------
-VOLTAGE_COL = "Battery (volts)"   # exact column name from the API (None = auto-detect)
+VOLTAGE_COL = "Battery(volts)"   # column name from the API (spaces/case ignored; None = auto-detect)
 VOLTAGE_CUTOFF = None     # e.g. 3.0 to draw a low-voltage line; None = no line
 VOLTAGE_TREND_DAYS = 7
+
+# Panels on the "Voltage & health" page, top to bottom. Add, remove or
+# reorder entries here; ylim=None means an automatic, outlier-trimmed range.
+HEALTH_PANELS = [
+    {"col": VOLTAGE_COL, "label": "Battery (V)", "ylim": (6, 9), "trend": True, "height": 1.6},
+    {"col": "SST(degC)", "label": "SST (°C)", "ylim": (0, 10)},
+    {"col": "GPS-Latitude(deg)", "label": "Latitude (°)", "ylim": None},
+    {"col": "GPS-Longitude(deg)", "label": "Longitude (°)", "ylim": None},
+    {"col": dt.GAPS, "label": "Hours since\nprevious report"},
+]
 
 OUT_DIR = "docs"
 ASSETS_DIR = os.path.join(OUT_DIR, "assets")
@@ -220,34 +230,26 @@ def main():
 
 
 def make_voltage_plots(archive):
-    """Voltage time series, report-gap plot and all-channels plot, all
-    from the FULL archive (whole deployment), for the second page."""
-    col = VOLTAGE_COL or dt.find_voltage_column(archive)
+    """Stacked health figure (voltage, SST, GPS, report gaps) from the
+    FULL archive (whole deployment), for the second page."""
+    col = dt.resolve_column(archive, VOLTAGE_COL) or dt.find_voltage_column(archive)
     info = {"col": col, "latest": None, "slope": None, "n_trend": 0}
-    if col and col in archive.columns:
+    if col:
         s = archive[col].dropna()
         if not s.empty:
             info["latest"] = (s.index[-1], float(s.iloc[-1]))
             info["min"], info["max"] = float(s.min()), float(s.max())
             info["slope"], info["n_trend"] = dt.voltage_trend(
                 archive, col, last_days=VOLTAGE_TREND_DAYS)
-            dt.plot_voltage(
-                archive, col, smooth_window=SMOOTH_WINDOW, cutoff=VOLTAGE_CUTOFF,
-                trend_days=VOLTAGE_TREND_DAYS,
-                title=f"Drifter {PLATFORM_ID} \u2014 {col}, full record",
-                save=True, outfile=os.path.join(ASSETS_DIR, "voltage.png"), show=False,
-            )
     else:
         print(f"No voltage column found. Columns: {list(archive.columns)}")
 
-    dt.plot_report_gaps(
-        archive, expected_interval_hours=3,
-        title=f"Drifter {PLATFORM_ID} \u2014 hours between reports",
-        save=True, outfile=os.path.join(ASSETS_DIR, "report_gaps.png"), show=False,
-    )
-    dt.plot_all_channels(
-        archive, title=f"Drifter {PLATFORM_ID} \u2014 all numeric channels",
-        save=True, outfile=os.path.join(ASSETS_DIR, "channels.png"), show=False,
+    panels = [dict(p, col=col) if p["col"] == VOLTAGE_COL else p for p in HEALTH_PANELS]
+    dt.plot_health_panels(
+        archive, panels, smooth_window=SMOOTH_WINDOW, trend_days=VOLTAGE_TREND_DAYS,
+        expected_interval_hours=3,
+        title=f"Drifter {PLATFORM_ID} \u2014 full record",
+        save=True, outfile=os.path.join(ASSETS_DIR, "health.png"), show=False,
     )
     return info
 
@@ -338,32 +340,18 @@ def write_voltage_html(summary, archive, info):
     <div class="stat"><div class="v">{slope_txt}</div><div class="k">trend, last {VOLTAGE_TREND_DAYS:g} days</div></div>
     <div class="stat"><div class="v">{info['min']:.3f} \u2013 {info['max']:.3f}</div><div class="k">min \u2013 max, full record</div></div>
     <div class="stat"><div class="v">{len(archive)}</div><div class="k">reports archived since<br>{archive.index.min():%Y-%m-%d}</div></div>
-  </div>
-  <figure>
-    <img src="assets/voltage.png" alt="Voltage time series">
-    <figcaption>{col} over the whole deployment (raw, smoothed, and recent linear trend)</figcaption>
-  </figure>"""
+  </div>"""
     else:
         stats = f"""
   <div class="banner warning">No voltage column was found in the data. Columns received:
     {", ".join(archive.columns)}. Set <code>VOLTAGE_COL</code> in generate_report.py.</div>"""
 
-    channels = ""
-    if os.path.isfile(os.path.join(ASSETS_DIR, "channels.png")):
-        channels = """
-  <h2>All channels</h2>
-  <figure>
-    <img src="assets/channels.png" alt="All numeric channels">
-    <figcaption>Every numeric column the drifter reports (axes trimmed to exclude single outliers)</figcaption>
-  </figure>"""
-
     body = f"""{stats}
-  <h2>Reporting cadence</h2>
   <figure>
-    <img src="assets/report_gaps.png" alt="Hours between reports">
-    <figcaption>Hours between consecutive reports; red bars are later than expected</figcaption>
-  </figure>
-{channels}"""
+    <img src="assets/health.png" alt="Battery voltage, SST, GPS position and reporting gaps">
+    <figcaption>Battery voltage (smoothed line and recent trend), SST, GPS position, and
+    hours between reports (red = later than expected), over the whole deployment</figcaption>
+  </figure>"""
     html = page("ASKJA Drifter \u2014 Voltage &amp; health", "voltage.html", generated_at, body)
     with open(os.path.join(OUT_DIR, "voltage.html"), "w") as f:
         f.write(html)
