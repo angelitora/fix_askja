@@ -76,6 +76,7 @@ HEALTH_PANELS = [
 OUT_DIR = "docs"
 ASSETS_DIR = os.path.join(OUT_DIR, "assets")
 LOGOS_DIR = os.path.join(OUT_DIR, "assets/logos")
+LOGO_COLUMNS = 3   # logos per row: 6 logos -> 2 rows of 3
 
 # No filename list to maintain — any image file (.png/.jpg/.jpeg/.svg/
 # .gif) placed in docs/assets/logos/ shows up automatically, in
@@ -259,8 +260,13 @@ PAGE_CSS = """
           margin: 2rem auto; padding: 0 1rem; color: #222; }
   h1 { font-size: 1.6rem; }
   h2 { font-size: 1.2rem; margin-top: 2rem; }
-  .logos { display: flex; flex-wrap: nowrap; align-items: center; gap: 1.5rem; margin-bottom: 1rem; }
-  .logos img { max-height: 60px; width: auto; border: none; border-radius: 0; }
+  /* Logos: a grid of LOGO_COLUMNS per row (2 rows for 6 logos), each
+     centred in its cell and scaled to fit, so the bar never runs wider
+     than the page. */
+  .logos { display: grid; grid-template-columns: repeat(var(--logo-cols, 3), 1fr);
+           align-items: center; justify-items: center; gap: 1rem 2rem; margin-bottom: 1.25rem; }
+  .logos img { max-height: 56px; max-width: 100%; width: auto; border: none; border-radius: 0;
+               object-fit: contain; }
   nav.tabs { display: flex; gap: 0.25rem; border-bottom: 2px solid #ddd; margin: 1rem 0 1.25rem; }
   nav.tabs a { padding: 0.5rem 1rem; text-decoration: none; color: #555;
                border-radius: 6px 6px 0 0; margin-bottom: -2px; border: 2px solid transparent; }
@@ -282,7 +288,7 @@ PAGE_CSS = """
   figure { margin: 0 0 1.25rem; }
   img { width: 100%; border-radius: 6px; border: 1px solid #ddd; }
   figcaption { font-size: 0.85rem; color: #555; margin-top: 0.3rem; text-align: center; }
-  @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } .logos img { max-height: 36px; } .logos { gap: 0.75rem; } }
+  @media (max-width: 700px) { .grid { grid-template-columns: 1fr; } .logos img { max-height: 34px; } .logos { gap: 0.75rem 1rem; } }
 """
 
 
@@ -294,7 +300,8 @@ def page_header(active, generated_at):
         imgs_html = "\n    ".join(
             f'<img src="assets/logos/{f}" alt="logo">' for f in logo_imgs
         )
-        logo_bar = f'<div class="logos">\n    {imgs_html}\n  </div>'
+        logo_bar = (f'<div class="logos" style="--logo-cols: {LOGO_COLUMNS}">'
+                    f'\n    {imgs_html}\n  </div>')
 
     tabs = [("index.html", "Temperature"), ("voltage.html", "Voltage &amp; health")]
     nav = ""
